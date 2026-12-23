@@ -1,4 +1,5 @@
-opencv-python
-mediapipe
-pyautogui
-numpy
+opencv-python>=4.8
+# The app uses MediaPipe's legacy "solutions" API, removed in 0.10.30.
+mediapipe>=0.10.9,<0.10.30
+pyautogui>=0.9.54
+numpy>=1.24

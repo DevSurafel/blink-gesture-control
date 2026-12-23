@@ -1,229 +1,236 @@
-import cv2
-import mediapipe as mp
-import pyautogui
-import time
-import math
+"""Blink + Gesture Control: double blink for a screenshot, three fingers to record the screen.
+
+Run ``python screenshot.py --help`` for all options.
+"""
+
+from __future__ import annotations
+
+import argparse
 import os
-import subprocess
-import numpy as np
+import sys
+import time
 
-# Mediapipe setup
-mp_face_mesh = mp.solutions.face_mesh
-face_mesh = mp_face_mesh.FaceMesh(refine_landmarks=True)
+from blink_core import (
+    FINGER_CONNECTIONS, LEFT_EYE, RIGHT_EYE, BlinkDetector, HoldTrigger,
+    bounding_box, eye_aspect_ratio, is_record_gesture, landmarks_to_points,
+    raised_fingers, suggest_threshold,
+)
+import platform_actions as actions
 
-mp_hands = mp.solutions.hands
-hands = mp_hands.Hands(static_image_mode=False, max_num_hands=1, min_detection_confidence=0.7)
+WINDOW = "Blink + Gesture Control App"
+PREVIEW = "Screenshot Preview"
 
-LEFT_EYE = [33, 160, 158, 133, 153, 144]
-RIGHT_EYE = [362, 385, 387, 263, 373, 380]
 
-# Finger connections for drawing lines (from wrist to fingertips)
-FINGER_CONNECTIONS = [
-    (0, 1, 2, 3, 4),    # Thumb
-    (0, 5, 6, 7, 8),    # Index
-    (0, 9, 10, 11, 12),  # Middle
-    (0, 13, 14, 15, 16), # Ring
-    (0, 17, 18, 19, 20)  # Pinky
-]
+def parse_args(argv=None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--camera", type=int, default=0, help="webcam index (default: 0)")
+    p.add_argument("--threshold", type=float, default=0.12,
+                   help="EAR below which an eye counts as closed (default: 0.12)")
+    p.add_argument("--calibrate", type=float, nargs="?", const=3.0, default=None, metavar="SECONDS",
+                   help="measure your open-eye EAR first and derive the threshold (default 3 s)")
+    p.add_argument("--calibration-factor", type=float, default=0.6,
+                   help="threshold = median open-eye EAR x factor (default: 0.6)")
+    p.add_argument("--min-closed-frames", type=int, default=1,
+                   help="frames the eyes must stay closed to count as a blink (default: 1)")
+    p.add_argument("--max-closed-frames", type=int, default=15,
+                   help="longer closures are ignored, not counted as blinks (default: 15)")
+    p.add_argument("--double-blink-window", type=float, default=1.0,
+                   help="max seconds between the two blinks of a double blink (default: 1.0)")
+    p.add_argument("--hold", type=float, default=1.0,
+                   help="seconds to hold the three-finger gesture (default: 1.0)")
+    p.add_argument("--output-dir", default=None,
+                   help="where screenshots and recordings go (default: Desktop, Pictures or home)")
+    p.add_argument("--screen-device", default="1",
+                   help="macOS avfoundation screen index for ffmpeg (default: 1)")
+    p.add_argument("--no-gestures", action="store_true", help="disable hand tracking / recording")
+    p.add_argument("--no-preview", action="store_true", help="don't show the screenshot preview")
+    p.add_argument("--quiet", action="store_true", help="no sound or speech")
+    args = p.parse_args(argv)
+    if not 0 < args.threshold < 1:
+        p.error("--threshold must be between 0 and 1")
+    if args.min_closed_frames < 1 or args.max_closed_frames < args.min_closed_frames:
+        p.error("need 1 <= --min-closed-frames <= --max-closed-frames")
+    return args
 
-def get_eye_ratio(landmarks, eye_indices, frame_width, frame_height):
-    points = []
-    for idx in eye_indices:
-        x = int(landmarks[idx].x * frame_width)
-        y = int(landmarks[idx].y * frame_height)
-        points.append((x, y))
-    left_right = math.dist(points[0], points[3])
-    top_bottom = (math.dist(points[1], points[5]) + math.dist(points[2], points[4])) / 2.0
-    return top_bottom / left_right
 
-def get_eye_bounding_box(landmarks, eye_indices, frame_width, frame_height):
-    points = []
-    for idx in eye_indices:
-        x = int(landmarks[idx].x * frame_width)
-        y = int(landmarks[idx].y * frame_height)
-        points.append((x, y))
-    
-    x_coords = [p[0] for p in points]
-    y_coords = [p[1] for p in points]
-    
-    x_min, x_max = min(x_coords), max(x_coords)
-    y_min, y_max = min(y_coords), max(y_coords)
-    
-    padding = 10
-    return (x_min - padding, y_min - padding, x_max + padding, y_max + padding)
+def load_mediapipe():
+    try:
+        import mediapipe as mp
+    except ImportError:
+        sys.exit("mediapipe is not installed: pip install -r requirements.txt")
+    if not hasattr(mp, "solutions"):
+        sys.exit(f"mediapipe {mp.__version__} removed the legacy 'solutions' API this app uses.\n"
+                 "Install a compatible version: pip install 'mediapipe>=0.10.9,<0.10.30' "
+                 "(needs Python 3.9-3.12).")
+    return mp
 
-def count_fingers(hand_landmarks):
-    finger_tips = [8, 12, 16]  # Index, Middle, Ring fingertips
-    finger_knuckles = [6, 10, 14]  # Corresponding knuckles
-    
-    count = 0
-    for tip_id, knuckle_id in zip(finger_tips, finger_knuckles):
-        tip_y = hand_landmarks.landmark[tip_id].y
-        knuckle_y = hand_landmarks.landmark[knuckle_id].y
-        if tip_y < knuckle_y:  # Finger is up when tip is above knuckle
-            count += 1
-    return count
 
-def draw_finger_lines(frame, hand_landmarks, frame_width, frame_height):
-    for finger in FINGER_CONNECTIONS:
-        for i in range(len(finger) - 1):
-            start = finger[i]
-            end = finger[i + 1]
-            start_point = (int(hand_landmarks.landmark[start].x * frame_width),
-                         int(hand_landmarks.landmark[start].y * frame_height))
-            end_point = (int(hand_landmarks.landmark[end].x * frame_width),
-                        int(hand_landmarks.landmark[end].y * frame_height))
-            cv2.line(frame, start_point, end_point, (255, 0, 0), 2)
+def eye_ears(face_landmarks, width, height):
+    left = landmarks_to_points(face_landmarks, LEFT_EYE, width, height)
+    right = landmarks_to_points(face_landmarks, RIGHT_EYE, width, height)
+    return left, right, eye_aspect_ratio(left), eye_aspect_ratio(right)
 
-def get_hand_bounding_box(hand_landmarks, frame_width, frame_height):
-    x_coords = [int(lm.x * frame_width) for lm in hand_landmarks.landmark]
-    y_coords = [int(lm.y * frame_height) for lm in hand_landmarks.landmark]
-    
-    x_min, x_max = min(x_coords), max(x_coords)
-    y_min, y_max = min(y_coords), max(y_coords)
-    
-    padding = 20
-    return (x_min - padding, y_min - padding, x_max + padding, y_max + padding)
 
-def show_notification(title, message):
-    subprocess.run(['osascript', '-e', f'display notification "{message}" with title "{title}"'])
+def calibrate(cap, face_mesh, cv2, seconds: float, factor: float) -> float | None:
+    """Record open-eye EAR for ``seconds`` and return a suggested threshold."""
+    samples, end = [], time.time() + seconds
+    while time.time() < end:
+        ok, frame = cap.read()
+        if not ok:
+            break
+        frame = cv2.flip(frame, 1)
+        h, w = frame.shape[:2]
+        res = face_mesh.process(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+        if res.multi_face_landmarks:
+            _, _, l_ear, r_ear = eye_ears(res.multi_face_landmarks[0].landmark, w, h)
+            samples.append((l_ear + r_ear) / 2)
+        cv2.putText(frame, f"Calibrating: keep eyes open ({end - time.time():.1f}s)", (20, 40),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 2)
+        cv2.imshow(WINDOW, frame)
+        if cv2.waitKey(1) & 0xFF == 27:
+            break
+    try:
+        return suggest_threshold(samples, factor)
+    except ValueError as exc:
+        print(f"Calibration failed ({exc}); keeping the configured threshold.")
+        return None
 
-def speak_message(message):
-    subprocess.run(['say', '-v', 'Samantha', message])
 
-def play_sound():
-    subprocess.run(['afplay', '/System/Library/Sounds/Submarine.aiff'])
+def take_screenshot(out_dir, cv2, show_preview: bool):
+    import numpy as np
+    import pyautogui
 
-def start_screen_recording(filename):
-    return subprocess.Popen([
-        'ffmpeg', '-y',
-        '-f', 'avfoundation', '-framerate', '30', '-i', '1:none',
-        '-pix_fmt', 'yuv420p', filename
-    ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    filename = os.path.join(out_dir, f"screenshot_{time.strftime('%Y%m%d_%H%M%S')}.png")
+    shot = pyautogui.screenshot()
+    shot.save(filename)
+    if show_preview:
+        preview = cv2.cvtColor(np.array(shot), cv2.COLOR_RGB2BGR)
+        h, w = preview.shape[:2]
+        scale = 500 / max(w, 1)
+        cv2.imshow(PREVIEW, cv2.resize(preview, (500, max(1, int(h * scale)))))
+    return filename
 
-def stop_screen_recording(process):
-    process.terminate()
 
-cap = cv2.VideoCapture(0)
+def main(argv=None) -> int:
+    args = parse_args(argv)
+    import cv2
+    mp = load_mediapipe()
 
-blink_counter = 0
-last_blink_time = 0
-blink_times = []
+    out_dir = args.output_dir or actions.default_output_dir()
+    os.makedirs(out_dir, exist_ok=True)
 
-recording_process = None
-recording = False
-last_gesture_time = 0
-three_finger_start_time = None
+    face_mesh = mp.solutions.face_mesh.FaceMesh(refine_landmarks=True, max_num_faces=1)
+    hands = None if args.no_gestures else mp.solutions.hands.Hands(
+        static_image_mode=False, max_num_hands=1, min_detection_confidence=0.7)
 
-desktop_path = os.path.join(os.path.expanduser("~"), "Desktop")
+    cap = cv2.VideoCapture(args.camera)
+    if not cap.isOpened():
+        print(f"Could not open camera {args.camera}.", file=sys.stderr)
+        return 1
 
-while True:
-    ret, frame = cap.read()
-    if not ret:
-        break
+    threshold = args.threshold
+    if args.calibrate:
+        suggested = calibrate(cap, face_mesh, cv2, args.calibrate, args.calibration_factor)
+        if suggested:
+            threshold = suggested
+            print(f"Calibrated blink threshold: {threshold}")
 
-    frame = cv2.flip(frame, 1)
-    frame_height, frame_width, _ = frame.shape
+    blinks = BlinkDetector(threshold=threshold, min_closed_frames=args.min_closed_frames,
+                           max_closed_frames=args.max_closed_frames,
+                           double_window=args.double_blink_window)
+    record_hold = HoldTrigger(hold_seconds=args.hold, cooldown=2.0)
+    recorder = actions.ScreenRecorder(screen_device=args.screen_device)
+    preview_until = 0.0
+    feedback = (lambda msg: None) if args.quiet else actions.speak
 
-    rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+    print(f"Saving to {out_dir}. Double blink = screenshot"
+          + ("" if args.no_gestures else ", hold 3 fingers = start/stop recording")
+          + ". ESC to quit.")
+    try:
+        while True:
+            ok, frame = cap.read()
+            if not ok:
+                print("Camera frame not available; stopping.", file=sys.stderr)
+                break
+            frame = cv2.flip(frame, 1)
+            h, w = frame.shape[:2]
+            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            now = time.time()
 
-    # Face processing
-    face_results = face_mesh.process(rgb)
+            face = face_mesh.process(rgb)
+            if face.multi_face_landmarks:
+                lm = face.multi_face_landmarks[0].landmark
+                left, right, l_ear, r_ear = eye_ears(lm, w, h)
+                for pts in (left, right):
+                    x1, y1, x2, y2 = bounding_box(pts, padding=10, frame_size=(w, h))
+                    cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 255, 0), 2)
+                # Both eyes must close, so use the larger EAR (winks are ignored).
+                event = blinks.update(max(l_ear, r_ear), now)
+                if event == "blink":
+                    print("Blink detected")
+                elif event == "double":
+                    path = take_screenshot(out_dir, cv2, not args.no_preview)
+                    if not args.no_preview:
+                        preview_until = now + 1.5
+                    actions.notify("Screenshot Taken", f"Saved as {os.path.basename(path)}")
+                    if not args.quiet:
+                        actions.play_sound()
+                    feedback("Screenshot captured")
+                cv2.putText(frame, f"EAR {max(l_ear, r_ear):.2f} / thr {blinks.threshold:.2f}",
+                            (10, h - 15), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
 
-    # Hand processing
-    hand_results = hands.process(rgb)
+            if hands is not None:
+                hand = hands.process(rgb)
+                if hand.multi_hand_landmarks:
+                    hl = hand.multi_hand_landmarks[0].landmark
+                    pts = [(p.x * w, p.y * h) for p in hl]
+                    x1, y1, x2, y2 = bounding_box(pts, padding=20, frame_size=(w, h))
+                    cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 0, 255), 2)
+                    for chain in FINGER_CONNECTIONS:
+                        for a, b in zip(chain, chain[1:]):
+                            cv2.line(frame, tuple(map(int, pts[a])), tuple(map(int, pts[b])),
+                                     (255, 0, 0), 2)
+                    up = raised_fingers(hl)
+                    label = "Finger" if len(up) == 1 else "Fingers"
+                    cv2.putText(frame, f"{label}: {len(up)}", (x1, max(20, y1 - 10)),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 2)
+                    if record_hold.update(is_record_gesture(up), now):
+                        if recorder.recording:
+                            saved = recorder.stop()
+                            actions.notify("Screen Recording", f"Saved {os.path.basename(saved)}")
+                            feedback("Recording stopped")
+                        else:
+                            name = os.path.join(out_dir, f"screen_record_{time.strftime('%Y%m%d_%H%M%S')}.mp4")
+                            if recorder.start(name):
+                                actions.notify("Screen Recording", "Recording started")
+                                feedback("Recording started")
+                    elif record_hold.started is not None:
+                        cv2.putText(frame, f"Hold... {int(record_hold.progress(now) * 100)}%",
+                                    (x1, min(h - 40, y2 + 30)), cv2.FONT_HERSHEY_SIMPLEX, 0.7,
+                                    (0, 255, 0), 2)
+                else:
+                    record_hold.update(False, now)
 
-    # --- Blink detection and eye bounding boxes ---
-    if face_results.multi_face_landmarks:
-        mesh = face_results.multi_face_landmarks[0]
+            if recorder.recording:
+                cv2.circle(frame, (w - 30, 30), 10, (0, 0, 255), -1)
+                cv2.putText(frame, "REC", (w - 85, 37), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 255), 2)
+            if preview_until and now > preview_until:
+                cv2.destroyWindow(PREVIEW)
+                preview_until = 0.0
 
-        left_eye_ratio = get_eye_ratio(mesh.landmark, LEFT_EYE, frame_width, frame_height)
-        right_eye_ratio = get_eye_ratio(mesh.landmark, RIGHT_EYE, frame_width, frame_height)
+            cv2.imshow(WINDOW, frame)
+            if cv2.waitKey(1) & 0xFF == 27:  # ESC
+                break
+    except KeyboardInterrupt:
+        pass
+    finally:
+        if recorder.recording:
+            saved = recorder.stop()
+            print(f"Recording saved to {saved}")
+        cap.release()
+        cv2.destroyAllWindows()
+    return 0
 
-        left_box = get_eye_bounding_box(mesh.landmark, LEFT_EYE, frame_width, frame_height)
-        right_box = get_eye_bounding_box(mesh.landmark, RIGHT_EYE, frame_width, frame_height)
-        
-        cv2.rectangle(frame, (left_box[0], left_box[1]), (left_box[2], left_box[3]), (0, 255, 0), 2)
-        cv2.rectangle(frame, (right_box[0], right_box[1]), (right_box[2], right_box[3]), (0, 255, 0), 2)
 
-        blink_threshold = 0.12
-
-        if left_eye_ratio < blink_threshold and right_eye_ratio < blink_threshold:
-            current_time = time.time()
-            if current_time - last_blink_time > 0.1:
-                blink_times.append(current_time)
-                last_blink_time = current_time
-                print(f"Blink detected!")
-
-            blink_times = [t for t in blink_times if current_time - t <= 2]
-
-            if len(blink_times) == 2:
-                if blink_times[-1] - blink_times[-2] <= 1:
-                    print("Double blink! Taking screenshot...")
-                    filename = os.path.join(desktop_path, f"screenshot_{int(time.time())}.png")
-                    screenshot = pyautogui.screenshot()
-                    screenshot.save(filename)
-
-                    show_notification("Screenshot Taken", f"Saved as {os.path.basename(filename)}")
-                    screenshot_cv = cv2.cvtColor(np.array(screenshot), cv2.COLOR_RGB2BGR)
-                    preview = cv2.resize(screenshot_cv, (500, 400))
-                    cv2.imshow("Preview", preview)
-                    cv2.waitKey(1500)
-                    cv2.destroyWindow("Preview")
-
-                    play_sound()
-                    speak_message("Screenshot captured!")
-                    time.sleep(2)
-                    blink_times = []
-
-    # --- Hand gesture detection and bounding box ---
-    if hand_results.multi_hand_landmarks:
-        current_time = time.time()
-        hand_landmarks = hand_results.multi_hand_landmarks[0]
-        
-        hand_box = get_hand_bounding_box(hand_landmarks, frame_width, frame_height)
-        cv2.rectangle(frame, (hand_box[0], hand_box[1]), (hand_box[2], hand_box[3]), (0, 0, 255), 2)
-        
-        # Draw finger lines
-        draw_finger_lines(frame, hand_landmarks, frame_width, frame_height)
-        
-        finger_count = count_fingers(hand_landmarks)
-        
-        # Display finger count with proper singular/plural form
-        finger_text = "Finger" if finger_count == 1 else "Fingers"
-        cv2.putText(frame, f'{finger_text}: {finger_count}', 
-                   (hand_box[0], hand_box[1] - 10), 
-                   cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 2)
-        
-        if current_time - last_gesture_time > 2:  # prevent spamming
-            if finger_count == 3:
-                if three_finger_start_time is None:
-                    three_finger_start_time = current_time
-                    cv2.putText(frame, 'Hold for 1 sec...', 
-                               (hand_box[0], hand_box[3] + 30),
-                               cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
-                elif current_time - three_finger_start_time >= 1:
-                    if not recording:
-                        filename = os.path.join(desktop_path, f"screen_record_{int(time.time())}.mp4")
-                        recording_process = start_screen_recording(filename)
-                        recording = True
-                        show_notification("Screen Recording", "Recording started!")
-                        speak_message("Recording started")
-                        print("Started recording...")
-                    else:
-                        stop_screen_recording(recording_process)
-                        recording = False
-                        show_notification("Screen Recording", "Recording stopped and saved.")
-                        speak_message("Recording stopped")
-                        print("Stopped recording...")
-                    last_gesture_time = current_time
-                    three_finger_start_time = None
-            else:
-                three_finger_start_time = None
-
-    cv2.imshow("Blink + Gesture Control App", frame)
-    if cv2.waitKey(1) & 0xFF == 27:  # ESC key
-        break
-
-cap.release()
-cv2.destroyAllWindows()
+if __name__ == "__main__":
+    sys.exit(main())
