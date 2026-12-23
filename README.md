@@ -2,7 +2,7 @@
 
 **Hands-free screen capture: double blink to take a screenshot, hold up three fingers to start or stop a screen recording.**
 
-![Python](https://img.shields.io/badge/Python-3.9--3.12-3776AB?logo=python&logoColor=white)
+![Python](https://img.shields.io/badge/Python-3.10--3.12-3776AB?logo=python&logoColor=white)
 ![OpenCV](https://img.shields.io/badge/OpenCV-4.x-5C3EE8?logo=opencv&logoColor=white)
 ![MediaPipe](https://img.shields.io/badge/MediaPipe-0.10.x-0097A7?logo=google&logoColor=white)
 ![Platforms](https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux-lightgrey)
@@ -60,7 +60,7 @@ Python, OpenCV, MediaPipe (Face Mesh and Hands, legacy `solutions` API), PyAutoG
 
 ## Setup
 
-Requires **Python 3.9 to 3.12**. MediaPipe 0.10.30 and newer removed the `mp.solutions` API this app uses, and those older wheels are not published for Python 3.13.
+Requires **Python 3.10 to 3.12**. MediaPipe 0.10.30 and newer removed the `mp.solutions` API this app uses, and those older wheels are not published for Python 3.13.
 
 ```bash
 git clone https://github.com/DevSurafel/EYE-BLINK-SCREENSHOT.git

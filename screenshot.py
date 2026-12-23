@@ -61,7 +61,7 @@ def load_mediapipe():
     if not hasattr(mp, "solutions"):
         sys.exit(f"mediapipe {mp.__version__} removed the legacy 'solutions' API this app uses.\n"
                  "Install a compatible version: pip install 'mediapipe>=0.10.9,<0.10.30' "
-                 "(needs Python 3.9-3.12).")
+                 "(needs Python 3.10-3.12).")
     return mp
 
 
