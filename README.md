@@ -7,7 +7,7 @@
 ![MediaPipe](https://img.shields.io/badge/MediaPipe-0.10.x-0097A7?logo=google&logoColor=white)
 ![Platforms](https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux-lightgrey)
 ![License](https://img.shields.io/badge/license-MIT-green)
-[![tests](https://github.com/DevSurafel/EYE-BLINK-SCREENSHOT/actions/workflows/tests.yml/badge.svg)](https://github.com/DevSurafel/EYE-BLINK-SCREENSHOT/actions/workflows/tests.yml)
+[![tests](https://github.com/DevSurafel/blink-gesture-control/actions/workflows/tests.yml/badge.svg)](https://github.com/DevSurafel/blink-gesture-control/actions/workflows/tests.yml)
 
 ## Overview
 
@@ -63,8 +63,8 @@ Python, OpenCV, MediaPipe (Face Mesh and Hands, legacy `solutions` API), PyAutoG
 Requires **Python 3.10 to 3.12**. MediaPipe 0.10.30 and newer removed the `mp.solutions` API this app uses, and those older wheels are not published for Python 3.13.
 
 ```bash
-git clone https://github.com/DevSurafel/EYE-BLINK-SCREENSHOT.git
-cd EYE-BLINK-SCREENSHOT
+git clone https://github.com/DevSurafel/blink-gesture-control.git
+cd blink-gesture-control
 python3.12 -m venv .venv && source .venv/bin/activate   # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
 ```
