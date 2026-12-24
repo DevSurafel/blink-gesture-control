@@ -152,4 +152,4 @@ MIT. Use, modify and distribute freely.
 ## Author
 
 **Surafel Diriba**
-[GitHub @DevSurafel](https://github.com/DevSurafel) · [Portfolio](https://devsurafel.github.io)
+[GitHub @DevSurafel](https://github.com/DevSurafel) · [Portfolio](https://devsurafel.github.io/?utm_source=blink-gesture-control)
